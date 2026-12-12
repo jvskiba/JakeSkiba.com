@@ -8,7 +8,7 @@ import {
 import "./bowlingDashboard.css";
 
 // Replace this with your "File > Share > Publish to web > CSV" Google Sheets link:
-const SHEET_CSV_URL = import.meta.env.BOWLING_STATS_SHEET_URL || "";
+const SHEET_CSV_URL = import.meta.env.VITE_BOWLING_STATS_SHEET_URL || "";
 
 // Original 7 colors + 7 additional distinct colors for expanding rosters
 const PALETTE = [
@@ -229,7 +229,7 @@ export default function BowlingDashboard() {
   };
 
 
-  const PASSCODE = import.meta.env.BOWLING_STATS_PASSCODE || "";
+  const PASSCODE = import.meta.env.VITE_BOWLING_STATS_PASSCODE || "";
   const [unlocked, setUnlocked] = useState(() => {
     if (!PASSCODE) return true;
     return localStorage.getItem("ld_unlocked") === PASSCODE;

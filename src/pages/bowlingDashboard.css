@@ -341,9 +341,15 @@
 
 .ld-table {
   width: 100%;
-  min-width: 540px;
+  min-width: 0;
   border-collapse: collapse;
   font-size: 0.9rem;
+}
+
+@media (max-width: 640px) {
+  .ld-table {
+    min-width: 520px;
+  }
 }
 
 .ld-table th,
