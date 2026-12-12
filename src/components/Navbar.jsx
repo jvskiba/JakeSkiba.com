@@ -20,6 +20,9 @@ function Navbar() {
           <button className={styles.button} onClick={() => navigate("/projects")}>
             Projects
           </button>
+          <button className={styles.button} onClick={() => navigate("/bowling")}>
+            Bowling Stats
+          </button>
         </div>
       </nav>
     </header>

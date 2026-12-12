@@ -9,15 +9,6 @@ function Footer() {
       <div className={styles.container}>
         {/* Row 1: Logo, Name, and Social Links */}
         <div className={styles.topRow}>
-          <div className={styles.brand} onClick={() => navigate("/")}>
-            <img 
-              src="/jvs_logo.png"
-              alt="JVS Logo" 
-              className={styles.logo} 
-            />
-            <span className={styles.name}>Jake Skiba</span>
-          </div>
-
           <div className={styles.socials}>
             <a 
               href="https://github.com/jvskiba" 
@@ -35,6 +26,11 @@ function Footer() {
             </a>
             <a href="https://www.instagram.com/jvskiba_photography/">
               Photography
+            </a>
+            <a 
+              href="mailto:jake@jakeskiba.com" 
+            >
+              Email Me
             </a>
           </div>
         </div>
