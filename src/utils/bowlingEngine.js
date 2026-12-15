@@ -5,9 +5,7 @@ export const FALLBACK_CSV = `Date,Number of Games,Jake,Grant,Davis,Walker,Justin
 20-Oct,6,526,594,576,696,,665,
 27-Oct,5,560,438,504,615,502,453,
 3-Nov,5,533,499,530,569,452,,512
-10-Nov,4,411,353,445,436,274,298,
-17-Nov,,,,,,,,
-24-Nov,2,211,181,217,179,194,205,`;
+10-Nov,4,411,353,445,436,274,298,`;
 
 export function probToAmerican(prob, roundTo = 5) {
   if (!Number.isFinite(prob) || prob <= 0.001) return "+9999";
@@ -286,4 +284,160 @@ export function runMonteCarlo(activePlayers, nSims = 100000, houseHold = 0.25) {
   );
 
   return { odds: sortedOdds, h2hProb, h2hMl };
+}
+
+
+export const FALLBACK_GAMES_CSV = `Metric,Game#,Jake,Grant,Davis,Walker,Justin,Alec,Dane,Ashley
+13-Oct,1,101,112,81,82,74,50,110,0
+,2,0,0,0,0,0,0,0,0
+,3,108,122,124,105,84,62,114,0
+,4,110,74,81,106,74,60,81,0
+,5,0,0,0,0,0,0,0,0
+20-Oct,1,88,107,96,96,67,93,0,0
+,2,90,105,0,0,74,0,0,0
+,3,88,86,90,93,65,143,0,0
+,4,89,119,85,161,,116,0,0
+,5,,,,,,,,0
+,6,,,,,,,,0
+27-Oct,1,119,93,92,103,83,103,0,0
+,2,134,85,97,116,104,85,0,0
+,3,80,106,96,118,118,92,0,0
+,4,,,,,,,,0
+,5,,,,,,,,0
+3-Nov,1,0,0,0,0,0,0,0,0
+,2,0,0,0,0,0,0,0,0
+,3,0,0,0,0,0,0,0,0
+,4,,,,,,,,
+,5,101,102,105,114,84,0,116,0
+10-Nov,1,127,81,100,124,61,98,0,0
+,2,108,65,158,103,79,87,0,0
+,3,128,120,137,139,73,62,0,0
+,4,0,0,0,0,0,0,0,0`;
+
+export function parseGameLogCsv(text) {
+  const rawLines = text
+    .trim()
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0);
+
+  if (rawLines.length < 2) {
+    throw new Error("Game log must have a header row and at least one game row.");
+  }
+
+  const delimiter = rawLines[0].includes("\t") ? "\t" : ",";
+  const rows = rawLines.map((line) => line.split(delimiter).map((c) => c.trim()));
+  const headers = rows[0];
+
+  const gameColIdx = headers.findIndex((h) => h.toLowerCase().includes("game"));
+  if (gameColIdx === -1) {
+    throw new Error("Could not find a 'Game#' column in the game log header.");
+  }
+
+  const playerCols = [];
+  headers.forEach((h, idx) => {
+    if (idx !== 0 && idx !== gameColIdx && h) {
+      playerCols.push({ name: h, colIdx: idx });
+    }
+  });
+
+  const entries = [];
+  let currentDate = "";
+
+  for (let r = 1; r < rows.length; r++) {
+    const row = rows[r];
+    if (row[0]) currentDate = row[0];
+    const gameNum = parseInt(row[gameColIdx], 10);
+    if (!currentDate || !Number.isFinite(gameNum)) continue;
+
+    const scores = {};
+    let anyPlayed = false;
+    playerCols.forEach((p) => {
+      const val = parseFloat(row[p.colIdx]);
+      if (Number.isFinite(val) && val > 0) {
+        scores[p.name] = val;
+        anyPlayed = true;
+      } else {
+        scores[p.name] = null;
+      }
+    });
+
+    // Skip rows where nobody recorded a score (e.g., all 0s / blanks)
+    if (!anyPlayed) continue;
+
+    entries.push({
+      id: `${currentDate}-G${gameNum}`,
+      shortLabel: `${currentDate} #${gameNum}`,
+      date: currentDate,
+      gameNum,
+      scores,
+    });
+  }
+
+  const players = playerCols
+    .map((p) => p.name)
+    .filter((name) => entries.some((e) => e.scores[name] !== null));
+
+  return { entries, players };
+}
+
+export function computeGameByGameStats(parsedLog) {
+  const { entries, players } = parsedLog;
+
+  return players
+    .map((name) => {
+      const played = entries
+        .map((e) => ({ date: e.date, gameNum: e.gameNum, score: e.scores[name] }))
+        .filter((x) => x.score !== null);
+
+      const count = played.length;
+      if (count === 0) return null;
+
+      const vals = played.map((x) => x.score);
+      const mean = vals.reduce((a, b) => a + b, 0) / count;
+      const sorted = [...vals].sort((a, b) => a - b);
+      const mid = Math.floor(count / 2);
+      const median =
+        count % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+
+      const stdDev =
+        count > 1
+          ? Math.sqrt(vals.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / (count - 1))
+          : 0;
+
+      const highObj = played.reduce((best, cur) => (cur.score > best.score ? cur : best));
+      const lowObj = played.reduce((best, cur) => (cur.score < best.score ? cur : best));
+
+      // Average by game slot within a night (G1, G2, G3, G4+)
+      const slotAvg = (predicate) => {
+        const subset = played.filter(predicate).map((x) => x.score);
+        return subset.length > 0
+          ? subset.reduce((a, b) => a + b, 0) / subset.length
+          : null;
+      };
+
+      // Last-5 vs prior games delta
+      const last5 = vals.slice(-5);
+      const last5Avg = last5.reduce((a, b) => a + b, 0) / last5.length;
+
+      return {
+        name,
+        gamesPlayed: count,
+        avg: mean,
+        median,
+        stdDev,
+        high: highObj.score,
+        highLabel: `${highObj.date} G${highObj.gameNum}`,
+        low: lowObj.score,
+        lowLabel: `${lowObj.date} G${lowObj.gameNum}`,
+        g1Avg: slotAvg((x) => x.gameNum === 1),
+        g2Avg: slotAvg((x) => x.gameNum === 2),
+        g3Avg: slotAvg((x) => x.gameNum === 3),
+        g4PlusAvg: slotAvg((x) => x.gameNum >= 4),
+        centuryCount: vals.filter((v) => v >= 100).length,
+        centuryPct: (vals.filter((v) => v >= 100).length / count) * 100,
+        last5Avg,
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.avg - a.avg);
 }

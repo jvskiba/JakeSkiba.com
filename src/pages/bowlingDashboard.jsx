@@ -4,11 +4,16 @@ import {
   parseScoresCsv,
   computePlayerStats,
   runMonteCarlo,
+  FALLBACK_GAMES_CSV,
+  parseGameLogCsv,
+  computeGameByGameStats,
 } from "../utils/bowlingEngine";
 import "./bowlingDashboard.css";
 
-// Replace this with your "File > Share > Publish to web > CSV" Google Sheets link:
+// Replace these with your "File > Share > Publish to web > CSV" Google Sheets links:
 const SHEET_CSV_URL = import.meta.env.VITE_BOWLING_STATS_SHEET_URL || "";
+const GAMES_CSV_URL = import.meta.env.VITE_BOWLING_GAMES_SHEET_URL || "";
+const PASSCODE = import.meta.env.VITE_BOWLING_STATS_PASSCODE || "";
 
 // Original 7 colors + 7 additional distinct colors for expanding rosters
 const PALETTE = [
@@ -28,78 +33,224 @@ const PALETTE = [
   "#94a3b8", // Cool Silver
 ];
 
+const TABS = [
+  { id: "odds", label: "Moneyline & Win Odds" },
+  { id: "stats", label: "Player Stats & PPG Trends" },
+  { id: "h2h", label: "Head-to-Head Matchups" },
+  { id: "games", label: "Game-by-Game Scores" },
+];
+
+function formatSigned(value, digits = 1) {
+  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`;
+}
+
+async function fetchMinuteCachedCsv(baseUrl) {
+  const separator = baseUrl.includes("?") ? "&" : "?";
+  const url = `${baseUrl}${separator}t=${Math.floor(Date.now() / 60000)}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+}
+
+function getMostImproved(playerStats) {
+  return [...playerStats]
+    .filter((p) => p.lastGameDelta !== null)
+    .sort((a, b) => b.lastGameDelta - a.lastGameDelta)[0];
+}
+
+function buildReceiptText({ latestCol, playerStats, mostImproved, odds }) {
+  if (playerStats.length === 0) return "";
+
+  const latestPerformers = latestCol
+    ? playerStats
+        .map((p) => ({ name: p.name, ppg: p.weeklyPpg[latestCol.idx] }))
+        .filter((p) => p.ppg !== null)
+        .sort((a, b) => b.ppg - a.ppg)
+    : [];
+
+  const topGun = latestPerformers[0];
+  const woodenSpoon =
+    latestPerformers.length > 1 ? latestPerformers[latestPerformers.length - 1] : null;
+
+  const lines = [
+    `📊 LEAGUE RECEIPT (${latestCol ? latestCol.date : "Latest"} Recap)`,
+    `━━━━━━━━━━━━━━━━━`,
+  ];
+
+  if (topGun) {
+    lines.push(`🏆 Top Gun: ${topGun.name} (${topGun.ppg.toFixed(1)} PPG)`);
+  }
+  if (woodenSpoon) {
+    lines.push(`🥄 Wooden Spoon: ${woodenSpoon.name} (${woodenSpoon.ppg.toFixed(1)} PPG)`);
+  }
+  if (mostImproved) {
+    lines.push(
+      `📈 Most Improved: ${mostImproved.name} (${formatSigned(mostImproved.lastGameDelta)})`
+    );
+  }
+
+  if (odds.length > 0) {
+    lines.push("", "🎲 NEXT WEEK LINES (Top-2 / Outright)");
+    odds.forEach((o) => {
+      lines.push(`• ${o.name}: ${o.groupStyleMl}  (${o.houseOutrightMl})`);
+    });
+  }
+
+  if (typeof window !== "undefined") {
+    lines.push("", `Full board: ${window.location.href}`);
+  }
+
+  return lines.join("\n");
+}
+
+async function copyOrShareText(text) {
+  // 1. Modern Clipboard API
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return "copied";
+    }
+  } catch {
+    // Fall through to iOS WebKit fallback
+  }
+
+  // 2. Synchronous textarea fallback (reliable on iOS Chrome / Safari)
+  try {
+    const textArea = document.createElement("textarea");
+    textArea.value = text;
+    textArea.setAttribute("readonly", "");
+    Object.assign(textArea.style, {
+      position: "fixed",
+      top: "0",
+      left: "0",
+      opacity: "0",
+    });
+    document.body.appendChild(textArea);
+
+    textArea.focus();
+    textArea.select();
+    textArea.setSelectionRange(0, text.length);
+
+    const copied = document.execCommand("copy");
+    document.body.removeChild(textArea);
+    if (copied) return "copied";
+  } catch {
+    // Fall through to native share
+  }
+
+  // 3. Native share sheet fallback
+  try {
+    if (navigator.share) {
+      await navigator.share({ title: "League Receipt", text });
+      return "shared";
+    }
+  } catch {
+    // User canceled share or unsupported
+  }
+
+  return "fallback";
+}
+
 export default function BowlingDashboard() {
   const [csvText, setCsvText] = useState(FALLBACK_CSV);
+  const [gamesCsvText, setGamesCsvText] = useState(FALLBACK_GAMES_CSV);
   const [dataSource, setDataSource] = useState("Sample Data");
   const [loading, setLoading] = useState(Boolean(SHEET_CSV_URL));
-  const [error, setError] = useState("");
+  const [fetchError, setFetchError] = useState("");
+  const [dataVersion, setDataVersion] = useState(0);
 
   const [activeMap, setActiveMap] = useState({});
   const [recencyWeight, setRecencyWeight] = useState(40);
   const [houseVig, setHouseVig] = useState(5);
   const [activeTab, setActiveTab] = useState("odds");
   const [hiddenLines, setHiddenLines] = useState({});
+  const [hiddenGameLines, setHiddenGameLines] = useState({});
   const [copiedState, setCopiedState] = useState("idle"); // idle | copied | shared
   const [showReceiptPreview, setShowReceiptPreview] = useState(false);
 
+  const [unlocked, setUnlocked] = useState(
+    () => !PASSCODE || localStorage.getItem("ld_unlocked") === PASSCODE
+  );
+  const [passInput, setPassInput] = useState("");
+  const [passError, setPassError] = useState(false);
+  
   useEffect(() => {
     if (!SHEET_CSV_URL) return;
     let cancelled = false;
     setLoading(true);
-    const url = `${SHEET_CSV_URL}${SHEET_CSV_URL.includes("?") ? "&" : "?"}t=${Math.floor(
-      Date.now() / 60000
-    )}`;
-    fetch(url)
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.text();
-      })
+
+    fetchMinuteCachedCsv(SHEET_CSV_URL)
       .then((text) => {
-        if (!cancelled) {
-          setCsvText(text);
-          setDataSource("Live Data");
-          setError("");
-        }
+        if (cancelled) return;
+        setCsvText(text);
+        setDataSource("Live Data");
+        setFetchError("");
+        setDataVersion((v) => v + 1);
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(`Could not fetch live sheet (${err.message}); showing cached sample data.`);
+          setFetchError(`Could not fetch live sheet (${err.message}); showing cached sample data.`);
         }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
+
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const parsed = useMemo(() => {
+  useEffect(() => {
+    if (!GAMES_CSV_URL) return;
+    let cancelled = false;
+
+    fetchMinuteCachedCsv(GAMES_CSV_URL)
+      .then((text) => {
+        if (!cancelled) setGamesCsvText(text);
+      })
+      .catch(() => {
+        // Keep cached fallback game log on fetch error
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const { parsed, parseError } = useMemo(() => {
     try {
-      return parseScoresCsv(csvText);
-    } catch (e) {
-      setError(e.message);
-      return null;
+      return { parsed: parseScoresCsv(csvText), parseError: "" };
+    } catch (err) {
+      return { parsed: null, parseError: err.message };
     }
   }, [csvText]);
 
-  const playerStats = useMemo(() => {
-    if (!parsed) return [];
-    return computePlayerStats(parsed, recencyWeight / 100);
-  }, [parsed, recencyWeight]);
+  const parsedGameLog = useMemo(() => {
+    try {
+      return parseGameLogCsv(gamesCsvText);
+    } catch {
+      return null;
+    }
+  }, [gamesCsvText]);
 
+  const playerStats = useMemo(
+    () => (parsed ? computePlayerStats(parsed, recencyWeight / 100) : []),
+    [parsed, recencyWeight]
+  );
+
+  const gameByGameStats = useMemo(
+    () => (parsedGameLog ? computeGameByGameStats(parsedGameLog) : []),
+    [parsedGameLog]
+  );
+
+  // Replace the old activeMap useEffect with this one:
   useEffect(() => {
     if (playerStats.length === 0) return;
-    setActiveMap((prev) => {
-      const next = { ...prev };
-      playerStats.forEach((p) => {
-        if (next[p.name] === undefined) {
-          next[p.name] = p.defaultActive;
-        }
-      });
-      return next;
-    });
-  }, [playerStats]);
+    setActiveMap(
+      Object.fromEntries(playerStats.map((p) => [p.name, p.defaultActive]))
+    );
+  }, [dataVersion, parsed]);
 
   const activePlayers = useMemo(
     () => playerStats.filter((p) => activeMap[p.name]),
@@ -111,131 +262,36 @@ export default function BowlingDashboard() {
     [activePlayers, houseVig]
   );
 
-  // Build formatted group-chat receipt text from latest slate + next-week lines
-  const receiptText = useMemo(() => {
-    if (!parsed || playerStats.length === 0) return "";
+  const validDateCols = useMemo(() => {
+    if (!parsed) return [];
+    return parsed.dates
+      .map((date, idx) => ({ date, idx }))
+      .filter((col) => parsed.games[col.idx] !== null);
+  }, [parsed]);
 
-    const validCols = parsed.dates
-      .map((d, idx) => ({ date: d, idx }))
-      .filter((x) => parsed.games[x.idx] !== null);
-    const latestCol = validCols[validCols.length - 1];
+  const mostImproved = useMemo(() => getMostImproved(playerStats), [playerStats]);
 
-    const latestPerformers = latestCol
-      ? playerStats
-          .map((p) => ({
-            name: p.name,
-            ppg: p.weeklyPpg[latestCol.idx],
-          }))
-          .filter((x) => x.ppg !== null)
-          .sort((a, b) => b.ppg - a.ppg)
-      : [];
+  const receiptText = useMemo(
+    () =>
+      buildReceiptText({
+        latestCol: validDateCols[validDateCols.length - 1],
+        playerStats,
+        mostImproved,
+        odds: simResult.odds,
+      }),
+    [validDateCols, playerStats, mostImproved, simResult.odds]
+  );
 
-    const topGun = latestPerformers[0];
-    const woodenSpoon =
-      latestPerformers.length > 1 ? latestPerformers[latestPerformers.length - 1] : null;
-    const mostImp = [...playerStats]
-      .filter((p) => p.lastGameDelta !== null)
-      .sort((a, b) => b.lastGameDelta - a.lastGameDelta)[0];
-
-    const lines = [
-      `📊 LEAGUE RECEIPT (${latestCol ? latestCol.date : "Latest"} Recap)`,
-      `━━━━━━━━━━━━━━━━━`,
-    ];
-
-    if (topGun) {
-      lines.push(`🏆 Top Gun: ${topGun.name} (${topGun.ppg.toFixed(1)} PPG)`);
-    }
-    if (woodenSpoon) {
-      lines.push(`🥄 Wooden Spoon: ${woodenSpoon.name} (${woodenSpoon.ppg.toFixed(1)} PPG)`);
-    }
-    if (mostImp) {
-      const sign = mostImp.lastGameDelta >= 0 ? "+" : "";
-      lines.push(
-        `📈 Most Improved: ${mostImp.name} (${sign}${mostImp.lastGameDelta.toFixed(1)})`
-      );
-    }
-
-    if (simResult.odds.length > 0) {
-      lines.push(``);
-      lines.push(`🎲 NEXT WEEK LINES (Top-2 / Outright)`);
-      simResult.odds.forEach((o) => {
-        lines.push(`• ${o.name}: ${o.groupStyleMl}  (${o.houseOutrightMl})`);
-      });
-    }
-
-    if (typeof window !== "undefined") {
-      lines.push(``);
-      lines.push(`Full board: ${window.location.href}`);
-    }
-
-    return lines.join("\n");
-  }, [parsed, playerStats, simResult]);
-
-    const handleShareReceipt = async () => {
+  const handleShareReceipt = async () => {
     if (!receiptText) return;
-
-    // 1. Try modern Clipboard API first
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(receiptText);
-        setCopiedState("copied");
-        setTimeout(() => setCopiedState("idle"), 2500);
-        return;
-      }
-    } catch {
-      // Fall through to iOS WebKit fallback
+    const outcome = await copyOrShareText(receiptText);
+    if (outcome === "fallback") {
+      setShowReceiptPreview(true);
+      return;
     }
-
-    // 2. Synchronous textarea fallback (reliable on iOS Chrome / Safari)
-    try {
-      const textArea = document.createElement("textarea");
-      textArea.value = receiptText;
-      textArea.setAttribute("readonly", "");
-      textArea.style.position = "fixed";
-      textArea.style.top = "0";
-      textArea.style.left = "0";
-      textArea.style.opacity = "0";
-      document.body.appendChild(textArea);
-
-      textArea.focus();
-      textArea.select();
-      textArea.setSelectionRange(0, receiptText.length); // Required for iOS
-
-      const success = document.execCommand("copy");
-      document.body.removeChild(textArea);
-
-      if (success) {
-        setCopiedState("copied");
-        setTimeout(() => setCopiedState("idle"), 2500);
-        return;
-      }
-    } catch {
-      // Fall through to native share / preview
-    }
-
-    // 3. Final fallback: iOS Share Sheet or open preview box
-    try {
-      if (navigator.share) {
-        await navigator.share({ title: "League Receipt", text: receiptText });
-        setCopiedState("shared");
-        setTimeout(() => setCopiedState("idle"), 2500);
-        return;
-      }
-    } catch {
-      // User canceled share or unsupported
-    }
-
-    setShowReceiptPreview(true);
+    setCopiedState(outcome);
+    setTimeout(() => setCopiedState("idle"), 2500);
   };
-
-
-  const PASSCODE = import.meta.env.VITE_BOWLING_STATS_PASSCODE || "";
-  const [unlocked, setUnlocked] = useState(() => {
-    if (!PASSCODE) return true;
-    return localStorage.getItem("ld_unlocked") === PASSCODE;
-  });
-  const [passInput, setPassInput] = useState("");
-  const [passError, setPassError] = useState(false);
 
   const handleUnlock = (e) => {
     e.preventDefault();
@@ -248,59 +304,75 @@ export default function BowlingDashboard() {
     }
   };
 
-  // Password Protecting
   if (!unlocked) {
     return (
-      <div className="ld-container" style={{ maxWidth: "420px", marginTop: "4rem" }}>
-        <div className="ld-card">
-          <h2>Bowling Stats — Restricted</h2>
-          <p className="ld-muted" style={{ marginBottom: "1rem" }}>
-            Enter the super secret passcode to view standings and analysis.
-          </p>
-          <form onSubmit={handleUnlock} style={{ display: "flex", gap: "0.5rem" }}>
-            <input
-              type="password"
-              value={passInput}
-              onChange={(e) => setPassInput(e.target.value)}
-              placeholder="Passcode"
-              style={{
-                flex: 1,
-                padding: "0.55rem 0.75rem",
-                borderRadius: "8px",
-                border: "1px solid #3f3f46",
-                background: "#27272a",
-                color: "#fafafa",
-              }}
-            />
-            <button type="submit" className="ld-share-btn">
-              Unlock
-            </button>
-          </form>
-          {passError && (
-            <p className="ld-neg" style={{ marginTop: "0.6rem", fontSize: "0.85rem" }}>
-              Wrong passcode. Try again.
-            </p>
-          )}
-        </div>
-      </div>
+      <PasscodeGate
+        passInput={passInput}
+        passError={passError}
+        onChange={setPassInput}
+        onSubmit={handleUnlock}
+      />
     );
   }
 
-
+  const error = fetchError || parseError;
   if (!parsed) {
     return <div className="ld-container">Error loading data: {error}</div>;
   }
 
-  const seasonLeader = [...playerStats].sort((a, b) => b.overallPpg - a.overallPpg)[0];
+  const sortedByPpg = [...playerStats].sort((a, b) => b.overallPpg - a.overallPpg);
+  const seasonLeader = sortedByPpg[0];
   const nextWeekFav = simResult.odds[0];
-  const mostImproved = [...playerStats]
-    .filter((p) => p.lastGameDelta !== null)
-    .sort((a, b) => b.lastGameDelta - a.lastGameDelta)[0];
   const highestVol = [...playerStats].sort((a, b) => b.volatility - a.volatility)[0];
 
-  const validDateCols = parsed.dates
-    .map((d, idx) => ({ date: d, idx }))
-    .filter((x) => parsed.games[x.idx] !== null);
+  const shareLabel =
+    copiedState === "copied"
+      ? "✓ Copied Recap!"
+      : copiedState === "shared"
+      ? "✓ Shared!"
+      : "📋 Copy Weekly Receipt";
+
+  const ppgSeries = playerStats.map((p) => ({
+    name: p.name,
+    points: validDateCols
+      .map((col, xIndex) => {
+        const val = p.weeklyPpg[col.idx];
+        return val !== null
+          ? {
+              xIndex,
+              val,
+              key: col.date,
+              tooltip: `${p.name} (${col.date}): ${val.toFixed(1)} PPG`,
+            }
+          : null;
+      })
+      .filter(Boolean),
+  }));
+
+  const gameSeries = parsedGameLog
+    ? parsedGameLog.players.map((name) => ({
+        name,
+        points: parsedGameLog.entries
+          .map((entry, xIndex) => {
+            const val = entry.scores[name];
+            return val !== null
+              ? {
+                  xIndex,
+                  val,
+                  key: entry.shortLabel,
+                  tooltip: `${name} (${entry.shortLabel}): ${val}`,
+                }
+              : null;
+          })
+          .filter(Boolean),
+      }))
+    : [];
+
+  const gameDateMarkers = parsedGameLog
+    ? parsedGameLog.entries
+        .map((e, xIndex) => ({ label: e.date, xIndex }))
+        .filter((item, idx, arr) => idx === 0 || item.label !== arr[idx - 1].label)
+    : [];
 
   return (
     <div className="ld-container">
@@ -318,11 +390,7 @@ export default function BowlingDashboard() {
             className={`ld-share-btn ${copiedState !== "idle" ? "copied" : ""}`}
             onClick={handleShareReceipt}
           >
-            {copiedState === "copied"
-              ? "✓ Copied Recap!"
-              : copiedState === "shared"
-              ? "✓ Shared!"
-              : "📋 Copy Weekly Receipt"}
+            {shareLabel}
           </button>
           <button
             type="button"
@@ -356,26 +424,22 @@ export default function BowlingDashboard() {
 
       {error && <div className="ld-alert">{error}</div>}
 
-      {/* Interactive Controls Bar */}
       <section className="ld-controls">
         <div className="ld-control-group">
           <label className="ld-label">Active Roster for Next Week</label>
           <div className="ld-pills">
-            {playerStats.map((p) => {
-              const isOn = Boolean(activeMap[p.name]);
-              return (
-                <button
-                  key={p.name}
-                  type="button"
-                  className={`ld-pill ${isOn ? "active" : ""}`}
-                  onClick={() =>
-                    setActiveMap((prev) => ({ ...prev, [p.name]: !prev[p.name] }))
-                  }
-                >
-                  {p.name}
-                </button>
-              );
-            })}
+            {playerStats.map((p) => (
+              <button
+                key={p.name}
+                type="button"
+                className={`ld-pill ${activeMap[p.name] ? "active" : ""}`}
+                onClick={() =>
+                  setActiveMap((prev) => ({ ...prev, [p.name]: !prev[p.name] }))
+                }
+              >
+                {p.name}
+              </button>
+            ))}
           </div>
         </div>
 
@@ -409,7 +473,6 @@ export default function BowlingDashboard() {
         </div>
       </section>
 
-      {/* Top KPI Cards */}
       <section className="ld-kpis">
         <div className="ld-kpi-card">
           <span className="ld-kpi-title">Season PPG Leader</span>
@@ -432,9 +495,7 @@ export default function BowlingDashboard() {
           <span className="ld-kpi-value">{mostImproved?.name || "—"}</span>
           <span className="ld-kpi-sub">
             {mostImproved
-              ? `${mostImproved.lastGameDelta >= 0 ? "+" : ""}${mostImproved.lastGameDelta.toFixed(
-                  1
-                )} PPG vs. prior (${mostImproved.lastGamePpg.toFixed(1)})`
+              ? `${formatSigned(mostImproved.lastGameDelta)} PPG vs. prior (${mostImproved.lastGamePpg.toFixed(1)})`
               : "N/A"}
           </span>
         </div>
@@ -445,29 +506,18 @@ export default function BowlingDashboard() {
         </div>
       </section>
 
-      {/* Navigation Tabs */}
       <nav className="ld-tabs">
-        <button
-          className={activeTab === "odds" ? "active" : ""}
-          onClick={() => setActiveTab("odds")}
-        >
-          Moneyline &amp; Win Odds
-        </button>
-        <button
-          className={activeTab === "stats" ? "active" : ""}
-          onClick={() => setActiveTab("stats")}
-        >
-          Player Stats &amp; PPG Trends
-        </button>
-        <button
-          className={activeTab === "h2h" ? "active" : ""}
-          onClick={() => setActiveTab("h2h")}
-        >
-          Head-to-Head Matchups
-        </button>
+        {TABS.map((tab) => (
+          <button
+            key={tab.id}
+            className={activeTab === tab.id ? "active" : ""}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
       </nav>
 
-      {/* TAB 1: MONEYLINE BOARD */}
       {activeTab === "odds" && (
         <div className="ld-grid-2">
           <div className="ld-card">
@@ -547,7 +597,6 @@ export default function BowlingDashboard() {
         </div>
       )}
 
-      {/* TAB 2: PLAYER STATS & PPG SVG CHART */}
       {activeTab === "stats" && (
         <div className="ld-stack">
           <div className="ld-card">
@@ -555,13 +604,23 @@ export default function BowlingDashboard() {
               <h2>Weekly Points Per Game (PPG) Trajectory</h2>
               <span className="ld-muted">Click a player name to toggle line &amp; rescale</span>
             </div>
-            <PpgTrendChart
-              players={playerStats}
-              validDateCols={validDateCols}
+            <TrendLineChart
+              series={ppgSeries}
+              totalX={validDateCols.length}
+              xTicks={validDateCols.map((col, xIndex) => ({ label: col.date, xIndex }))}
               hiddenLines={hiddenLines}
               onToggleLine={(name) =>
                 setHiddenLines((prev) => ({ ...prev, [name]: !prev[name] }))
               }
+              defaultDomain={[60, 120]}
+              getStep={(span) => (span <= 25 ? 5 : 10)}
+              minSpan={10}
+              bottomPad={35}
+              xLabelAnchor="middle"
+              xLabelYOffset={10}
+              xLabelFontSize={11}
+              strokeWidth={2.5}
+              pointRadius={4.5}
             />
           </div>
 
@@ -583,35 +642,31 @@ export default function BowlingDashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {[...playerStats]
-                    .sort((a, b) => b.overallPpg - a.overallPpg)
-                    .map((p) => (
-                      <tr key={p.name}>
-                        <td className="ld-bold ld-sticky-col">{p.name}</td>
-                        <td>{p.weeks}</td>
-                        <td>{p.games}</td>
-                        <td>{p.totalPts.toLocaleString()}</td>
-                        <td className="ld-bold">{p.overallPpg.toFixed(1)}</td>
-                        <td
-                          className={
-                            p.lastGameDelta === null
-                              ? "ld-muted"
-                              : p.lastGameDelta >= 0
-                              ? "ld-pos"
-                              : "ld-neg"
-                          }
-                        >
-                          {p.lastGameDelta === null
-                            ? "—"
-                            : `${p.lastGameDelta >= 0 ? "+" : ""}${p.lastGameDelta.toFixed(1)}`}
-                        </td>
-                        <td>
-                          {p.minPpg.toFixed(1)} – {p.maxPpg.toFixed(1)}
-                        </td>
-                        <td>{p.weeklyWins}</td>
-                        <td>{p.avgRank.toFixed(2)}</td>
-                      </tr>
-                    ))}
+                  {sortedByPpg.map((p) => (
+                    <tr key={p.name}>
+                      <td className="ld-bold ld-sticky-col">{p.name}</td>
+                      <td>{p.weeks}</td>
+                      <td>{p.games}</td>
+                      <td>{p.totalPts.toLocaleString()}</td>
+                      <td className="ld-bold">{p.overallPpg.toFixed(1)}</td>
+                      <td
+                        className={
+                          p.lastGameDelta === null
+                            ? "ld-muted"
+                            : p.lastGameDelta >= 0
+                            ? "ld-pos"
+                            : "ld-neg"
+                        }
+                      >
+                        {p.lastGameDelta === null ? "—" : formatSigned(p.lastGameDelta)}
+                      </td>
+                      <td>
+                        {p.minPpg.toFixed(1)} – {p.maxPpg.toFixed(1)}
+                      </td>
+                      <td>{p.weeklyWins}</td>
+                      <td>{p.avgRank.toFixed(2)}</td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -619,7 +674,6 @@ export default function BowlingDashboard() {
         </div>
       )}
 
-      {/* TAB 3: HEAD-TO-HEAD MATRIX */}
       {activeTab === "h2h" && (
         <div className="ld-card">
           <h2>Head-to-Head Matchups (Row Player vs. Column Player)</h2>
@@ -664,37 +718,165 @@ export default function BowlingDashboard() {
           </div>
         </div>
       )}
+
+      {activeTab === "games" && parsedGameLog && (
+        <div className="ld-stack">
+          <div className="ld-card">
+            <div className="ld-card-head">
+              <h2>Individual Game Scores</h2>
+              <span className="ld-muted">Click a player name to toggle line &amp; rescale</span>
+            </div>
+            <TrendLineChart
+              series={gameSeries}
+              totalX={parsedGameLog.entries.length}
+              xTicks={gameDateMarkers}
+              showVerticalXGrid
+              hiddenLines={hiddenGameLines}
+              onToggleLine={(name) =>
+                setHiddenGameLines((prev) => ({ ...prev, [name]: !prev[name] }))
+              }
+              defaultDomain={[40, 170]}
+              getStep={(span) => (span <= 40 ? 10 : 20)}
+              minSpan={0}
+              bottomPad={40}
+              xLabelAnchor="start"
+              xLabelYOffset={12}
+              xLabelFontSize={10}
+              strokeWidth={2.2}
+              pointRadius={4}
+            />
+          </div>
+
+          <div className="ld-card">
+            <div className="ld-card-head">
+              <h2>Game-Level Breakdown &amp; Fatigue Splits</h2>
+              <span className="ld-mobile-hint">Swipe →</span>
+            </div>
+            <div className="ld-table-wrap">
+              <table className="ld-table">
+                <thead>
+                  <tr>
+                    <th className="ld-sticky-col">Player</th>
+                    <th>Games</th>
+                    <th>Avg</th>
+                    <th>Median</th>
+                    <th>Game SD</th>
+                    <th>High</th>
+                    <th>Low</th>
+                    <th>100+ Rate</th>
+                    <th>Last 5</th>
+                    <th>G1</th>
+                    <th>G2</th>
+                    <th>G3</th>
+                    <th>G4+</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {gameByGameStats.map((p) => (
+                    <tr key={p.name}>
+                      <td className="ld-bold ld-sticky-col">{p.name}</td>
+                      <td>{p.gamesPlayed}</td>
+                      <td className="ld-bold">{p.avg.toFixed(1)}</td>
+                      <td>{p.median.toFixed(1)}</td>
+                      <td>±{p.stdDev.toFixed(1)}</td>
+                      <td className="ld-pos" title={p.highLabel}>
+                        {p.high}
+                      </td>
+                      <td className="ld-neg" title={p.lowLabel}>
+                        {p.low}
+                      </td>
+                      <td>
+                        {p.centuryPct.toFixed(0)}% ({p.centuryCount})
+                      </td>
+                      <td>{p.last5Avg.toFixed(1)}</td>
+                      <td>{p.g1Avg !== null ? p.g1Avg.toFixed(1) : "—"}</td>
+                      <td>{p.g2Avg !== null ? p.g2Avg.toFixed(1) : "—"}</td>
+                      <td>{p.g3Avg !== null ? p.g3Avg.toFixed(1) : "—"}</td>
+                      <td>{p.g4PlusAvg !== null ? p.g4PlusAvg.toFixed(1) : "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-function PpgTrendChart({ players, validDateCols, hiddenLines, onToggleLine }) {
+function PasscodeGate({ passInput, passError, onChange, onSubmit }) {
+  return (
+    <div className="ld-container" style={{ maxWidth: "420px", marginTop: "4rem" }}>
+      <div className="ld-card">
+        <h2>Bowling Stats — Restricted</h2>
+        <p className="ld-muted" style={{ marginBottom: "1rem" }}>
+          Enter the super secret passcode to view standings and analysis.
+        </p>
+        <form onSubmit={onSubmit} style={{ display: "flex", gap: "0.5rem" }}>
+          <input
+            type="password"
+            value={passInput}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder="Passcode"
+            style={{
+              flex: 1,
+              padding: "0.55rem 0.75rem",
+              borderRadius: "8px",
+              border: "1px solid #3f3f46",
+              background: "#27272a",
+              color: "#fafafa",
+            }}
+          />
+          <button type="submit" className="ld-share-btn">
+            Unlock
+          </button>
+        </form>
+        {passError && (
+          <p className="ld-neg" style={{ marginTop: "0.6rem", fontSize: "0.85rem" }}>
+            Wrong passcode. Try again.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TrendLineChart({
+  series,
+  totalX,
+  xTicks,
+  showVerticalXGrid = false,
+  hiddenLines,
+  onToggleLine,
+  defaultDomain,
+  getStep,
+  minSpan,
+  bottomPad,
+  xLabelAnchor,
+  xLabelYOffset,
+  xLabelFontSize,
+  strokeWidth,
+  pointRadius,
+}) {
   const width = 820;
   const height = 290;
-  const pad = { top: 20, right: 25, bottom: 35, left: 45 };
+  const pad = { top: 20, right: 25, bottom: bottomPad, left: 45 };
 
-  const visiblePlayers = players.filter((p) => !hiddenLines[p.name]);
-  const visibleVals = visiblePlayers.flatMap((p) =>
-    validDateCols.map((c) => p.weeklyPpg[c.idx]).filter((v) => v !== null)
-  );
-
+  const visibleSeries = series.filter((s) => !hiddenLines[s.name]);
+  const visibleVals = visibleSeries.flatMap((s) => s.points.map((pt) => pt.val));
   const activeVals =
-    visibleVals.length > 0
-      ? visibleVals
-      : players.flatMap((p) =>
-          validDateCols.map((c) => p.weeklyPpg[c.idx]).filter((v) => v !== null)
-        );
+    visibleVals.length > 0 ? visibleVals : series.flatMap((s) => s.points.map((pt) => pt.val));
 
-  const rawMin = activeVals.length > 0 ? Math.min(...activeVals) : 60;
-  const rawMax = activeVals.length > 0 ? Math.max(...activeVals) : 120;
-  const span = Math.max(10, rawMax - rawMin);
-  const step = span <= 25 ? 5 : 10;
+  const rawMin = activeVals.length > 0 ? Math.min(...activeVals) : defaultDomain[0];
+  const rawMax = activeVals.length > 0 ? Math.max(...activeVals) : defaultDomain[1];
+  const step = getStep(Math.max(minSpan, rawMax - rawMin));
 
   const minY = Math.floor((rawMin - step * 0.5) / step) * step;
   const maxY = Math.ceil((rawMax + step * 0.5) / step) * step;
 
   const xScale = (i) =>
-    pad.left + (i / Math.max(1, validDateCols.length - 1)) * (width - pad.left - pad.right);
+    pad.left + (i / Math.max(1, totalX - 1)) * (width - pad.left - pad.right);
   const yScale = (val) =>
     pad.top + ((maxY - val) / Math.max(1, maxY - minY)) * (height - pad.top - pad.bottom);
 
@@ -704,18 +886,18 @@ function PpgTrendChart({ players, validDateCols, hiddenLines, onToggleLine }) {
   return (
     <div>
       <div className="ld-chart-legend">
-        {players.map((p, idx) => {
+        {series.map((s, idx) => {
           const color = PALETTE[idx % PALETTE.length];
-          const hidden = Boolean(hiddenLines[p.name]);
+          const hidden = Boolean(hiddenLines[s.name]);
           return (
             <button
-              key={p.name}
+              key={s.name}
               type="button"
               className={`ld-legend-btn ${hidden ? "off" : ""}`}
-              onClick={() => onToggleLine(p.name)}
+              onClick={() => onToggleLine(s.name)}
             >
               <span className="ld-swatch" style={{ backgroundColor: color }} />
-              {p.name}
+              {s.name}
             </button>
           );
         })}
@@ -732,45 +914,71 @@ function PpgTrendChart({ players, validDateCols, hiddenLines, onToggleLine }) {
               stroke="#27272a"
               strokeDasharray="3 3"
             />
-            <text x={pad.left - 8} y={yScale(tick) + 4} textAnchor="end" fill="#a1a1aa" fontSize="11">
+            <text
+              x={pad.left - 8}
+              y={yScale(tick) + 4}
+              textAnchor="end"
+              fill="#a1a1aa"
+              fontSize="11"
+            >
               {tick}
             </text>
           </g>
         ))}
 
-        {validDateCols.map((col, i) => (
-          <text
-            key={col.date}
-            x={xScale(i)}
-            y={height - 10}
-            textAnchor="middle"
-            fill="#a1a1aa"
-            fontSize="11"
-          >
-            {col.date}
-          </text>
+        {xTicks.map((tick) => (
+          <g key={`${tick.label}-${tick.xIndex}`}>
+            {showVerticalXGrid && (
+              <line
+                x1={xScale(tick.xIndex)}
+                x2={xScale(tick.xIndex)}
+                y1={pad.top}
+                y2={height - pad.bottom}
+                stroke="#27272a"
+                strokeWidth="1"
+              />
+            )}
+            <text
+              x={xScale(tick.xIndex)}
+              y={height - xLabelYOffset}
+              textAnchor={xLabelAnchor}
+              fill="#a1a1aa"
+              fontSize={xLabelFontSize}
+            >
+              {tick.label}
+            </text>
+          </g>
         ))}
 
-        {players.map((p, idx) => {
-          if (hiddenLines[p.name]) return null;
+        {series.map((s, idx) => {
+          if (hiddenLines[s.name]) return null;
           const color = PALETTE[idx % PALETTE.length];
-          const pts = validDateCols
-            .map((col, i) => {
-              const val = p.weeklyPpg[col.idx];
-              return val !== null ? { x: xScale(i), y: yScale(val), val, date: col.date } : null;
-            })
-            .filter(Boolean);
-
-          const pathD = pts
-            .map((pt, i) => `${i === 0 ? "M" : "L"} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`)
+          const pathD = s.points
+            .map(
+              (pt, i) =>
+                `${i === 0 ? "M" : "L"} ${xScale(pt.xIndex).toFixed(1)} ${yScale(pt.val).toFixed(1)}`
+            )
             .join(" ");
 
           return (
-            <g key={p.name}>
-              <path d={pathD} fill="none" stroke={color} strokeWidth="2.5" />
-              {pts.map((pt) => (
-                <circle key={pt.date} cx={pt.x} cy={pt.y} r="4.5" fill={color}>
-                  <title>{`${p.name} (${pt.date}): ${pt.val.toFixed(1)} PPG`}</title>
+            <g key={s.name}>
+              <path
+                d={pathD}
+                fill="none"
+                stroke={color}
+                strokeWidth={strokeWidth}
+                strokeOpacity="0.65"
+                strokeDasharray="4 3"
+              />
+              {s.points.map((pt) => (
+                <circle
+                  key={pt.key}
+                  cx={xScale(pt.xIndex)}
+                  cy={yScale(pt.val)}
+                  r={pointRadius}
+                  fill={color}
+                >
+                  <title>{pt.tooltip}</title>
                 </circle>
               ))}
             </g>
